@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Deta Surf launcher (Arch package). Start flags, one per line, live in
+# ~/.config/deta-surf-flags.conf; without that file the Wayland defaults apply.
+export CHROME_DESKTOP=deta-surf.desktop
+flags_file="${XDG_CONFIG_HOME:-$HOME/.config}/deta-surf-flags.conf"
+flags=()
+if [[ -f $flags_file ]]; then
+  while IFS= read -r line; do
+    line="${line%%#*}"; line="${line//[[:space:]]/}"
+    [[ -n $line ]] && flags+=("$line")
+  done <"$flags_file"
+else
+  flags=(--ozone-platform-hint=auto --enable-features=WaylandWindowDecorations
+         --enable-wayland-ime --wayland-text-input-version=3)
+fi
+app=/opt/deta-surf/desktop
+
+# After an upgrade, a Surf still running from the old version keeps the single-instance
+# lock: a new launch hands over to it and quits, and the old process cannot open a window
+# because its files are gone, so nothing appears. Stop such leftovers first: their
+# executable shows as deleted. Only this user's processes can be read here.
+stale=()
+for exe in /proc/[0-9]*/exe; do
+  [[ $(readlink "$exe" 2>/dev/null) == "$app (deleted)" ]] && stale+=("${exe//[^0-9]/}")
+done
+if (( ${#stale[@]} )); then
+  kill -TERM "${stale[@]}" 2>/dev/null
+  for _ in {1..30}; do
+    alive=()
+    for pid in "${stale[@]}"; do kill -0 "$pid" 2>/dev/null && alive+=("$pid"); done
+    (( ${#alive[@]} )) || break
+    sleep 0.1
+  done
+  (( ${#alive[@]} )) && kill -KILL "${alive[@]}" 2>/dev/null
+fi
+
+exec "$app" "${flags[@]}" "$@"

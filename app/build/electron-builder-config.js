@@ -73,7 +73,9 @@ function electronBuilderConfig() {
       artifactName: `${params.buildName}-${params.appVersion}.\${arch}.\${ext}`
     },
     linux: {
-      target: ['AppImage'],
+      // LINUX_TARGETS=dir builds the unpacked app only (used by packaging/arch/PKGBUILD).
+      // Unset, the default stays AppImage.
+      target: (process.env.LINUX_TARGETS || 'AppImage').split(',').map((t) => t.trim()),
       maintainer: 'deta.surf',
       artifactName: `${params.buildName}-${params.appVersion}.\${arch}.\${ext}`,
       category: 'WebBrowser'

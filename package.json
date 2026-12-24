@@ -58,6 +58,10 @@
     "expr-eval-fork": "^3.0.0",
     "gray-matter/js-yaml": "3.14.2",
     "front-matter/js-yaml": "3.14.2",
-    "electron-builder/**/js-yaml": "4.1.1"
+    "electron-builder/**/js-yaml": "4.1.1",
+    "prosemirror-view": "^1.45.0",
+    "markdown-it": "^14.3.3",
+    "lodash": "^4.18.1",
+    "dompurify": "^3.5.2"
   }
 }

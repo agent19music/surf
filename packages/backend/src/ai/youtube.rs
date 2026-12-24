@@ -186,7 +186,7 @@ pub fn fetch_transcript(
                     }
                 }
             Ok(Event::Text(e)) if in_text => {
-                let text = e.unescape().unwrap().into_owned();
+                let text = quick_xml::escape::unescape(&e.decode().unwrap()).unwrap().into_owned();
                 current_text = text.clone();
                 full_text.push_str(&text);
                 full_text.push(' ');

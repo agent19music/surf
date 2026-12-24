@@ -1,10 +1,7 @@
 name: Test build on PR label
 
 permissions:
-  id-token: write
-  contents: write
-  issues: write
-  pull-requests: write
+  contents: read
 
 on:
   pull_request:
@@ -19,26 +16,32 @@ jobs:
       version_tag: ${{ steps.set-version-tag.outputs.VERSION_TAG }}
     steps:
       - id: set-matrix
+        env:
+          LABEL_NAME: ${{ github.event.label.name }}
         run: |
-          matrix="{\"include\":["
-          if [[ "${{ github.event.label.name }}" == "pr-build-mac" ]]; then
+          matrix='{"include":['
+          if [[ "$LABEL_NAME" == "pr-build-mac" ]]; then
             matrix="$matrix{\"os\":\"macos-14\",\"architecture\":\"arm\",\"build_command\":\"yarn build:desktop:mac:arm\"},"
           fi
-          if [[ "${{ github.event.label.name }}" == "pr-build-mac-intel" ]]; then
+          if [[ "$LABEL_NAME" == "pr-build-mac-intel" ]]; then
             matrix="$matrix{\"os\":\"macos-14\",\"architecture\":\"arm\",\"build_command\":\"yarn build:desktop:mac:x64\"},"
           fi
-          if [[ "${{ github.event.label.name }}" == "pr-build-win" ]]; then
+          if [[ "$LABEL_NAME" == "pr-build-win" ]]; then
             matrix="$matrix{\"os\":\"windows-latest\",\"architecture\":\"x64\",\"build_command\":\"yarn build:desktop:win:x64\"},"
           fi
-          if [[ "${{ github.event.label.name }}" == "pr-build-linux" ]]; then
+          if [[ "$LABEL_NAME" == "pr-build-linux" ]]; then
             matrix="$matrix{\"os\":\"ubuntu-22.04\",\"architecture\":\"x64\",\"build_command\":\"yarn build:desktop:lin:x64\"},"
           fi
           matrix="${matrix%,}]}"
-          echo "matrix=$matrix" >> $GITHUB_OUTPUT
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
       - id: set-version-tag
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
-          SHORT_SHA=$(echo ${{ github.sha }} | cut -c 1-7)
-          echo "VERSION_TAG=${{ github.head_ref }}-$SHORT_SHA" | sed 's/\//-/g' >> $GITHUB_OUTPUT
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+          SAFE_REF=$(printf '%s' "$HEAD_REF" | tr '/' '-')
+          echo "VERSION_TAG=${SAFE_REF}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -46,7 +49,7 @@ jobs:
       matrix: ${{fromJson(needs.prepare.outputs.matrix)}}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -54,18 +57,15 @@ jobs:
           node-version: 24.13.1
 
       - name: Set up Rust
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          override: true
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Cache node_modules
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: '**/node_modules'
-          key: ${{ runner.os }}-${{ matrix.architecture }}-node-${{ hashFiles('**/yarn.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-node-${{ hashFiles('**/yarn.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ matrix.architecture }}-node-
+            ${{ runner.os }}-${{ runner.arch }}-node-
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
@@ -73,14 +73,14 @@ jobs:
           workspaces: |
             packages/backend
             packages/backend-server
-          key: ${{ runner.os }}-${{ matrix.architecture }}-rust-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache cargo-about binary
         id: cache-cargo-about
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/cargo-about
-          key: ${{ runner.os }}-${{ matrix.architecture }}-cargo-about-0.8.2
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-about-0.8.2
 
       - name: Install cargo-about
         if: steps.cache-cargo-about.outputs.cache-hit != 'true'
@@ -91,7 +91,7 @@ jobs:
           yarn config set network-timeout 300000
           yarn install --frozen-lockfile --network-timeout 300000
 
-      - name: Build for ${{ matrix.os }}-${{ matrix.architecture }}
+      - name: Build for ${{ matrix.os }}-${{ runner.arch }}
         run: ${{ matrix.build_command }}
         env:
           APP_VERSION: 0.0.1-${{ needs.prepare.outputs.version_tag }}
@@ -100,6 +100,13 @@ jobs:
           R_VITE_APP_VERSION: 0.0.1-${{ needs.prepare.outputs.version_tag }}
 
           HUSKY: 0
+          # Never look for signing certificates in the runner store. Windows/macOS signing
+          # only happens when a CSC_LINK / WIN_CSC_LINK secret is configured below.
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
           NODE_OPTIONS: --max_old_space_size=8192
 
           PRODUCT_NAME: 'Surf'
@@ -109,7 +116,7 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ needs.prepare.outputs.version_tag }}-build-${{ matrix.os }}-${{ matrix.architecture }}
+          name: ${{ needs.prepare.outputs.version_tag }}-build-${{ matrix.os }}-${{ runner.arch }}
           path: |
             app/dist/*.dmg
             app/dist/*.exe
@@ -119,13 +126,18 @@ jobs:
 
   comment-on-pr:
     needs: [prepare, build]
+    permissions:
+      actions: read
+      pull-requests: write
     runs-on: ubuntu-22.04
     steps:
       - name: Comment on Pull Request
         uses: actions/github-script@v7
+        env:
+          VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
         with:
           script: |
-            const version = '${{ needs.prepare.outputs.version_tag }}';
+            const version = process.env.VERSION_TAG || 'unknown';
             const runId = context.runId;
 
             const artifacts = await github.rest.actions.listWorkflowRunArtifacts({
@@ -142,7 +154,7 @@ jobs:
 
             const body = `✅ Build completed successfully for version \`${version}\`\n\n**Download artifacts:**\n${artifactLinks}`;
 
-            github.rest.issues.createComment({
+            await github.rest.issues.createComment({
               issue_number: context.issue.number,
               owner: context.repo.owner,
               repo: context.repo.repo,
