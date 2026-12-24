@@ -1,0 +1,184 @@
+name: Fork build (Windows, Linux, Arch)
+
+# Manual builds for the personal fork. Builds the Windows NSIS installer, the Linux
+# AppImage, and the Arch Linux package (packaging/arch), then uploads them as workflow
+# artifacts. It never creates releases and needs no secrets: builds are unsigned unless
+# CSC_LINK / WIN_CSC_LINK secrets exist.
+#
+# workflow_dispatch only works once this file is on the default branch (main). Until
+# then, pushing a branch named ci/** runs it.
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_version:
+        type: string
+        description: 'App version (empty = version in app/package.json)'
+        required: false
+        default: ''
+      build_windows:
+        type: boolean
+        description: 'Build Windows x64 (NSIS)'
+        default: true
+      build_linux:
+        type: boolean
+        description: 'Build Linux x64 (AppImage)'
+        default: true
+      build_arch:
+        type: boolean
+        description: 'Build Arch Linux package (deta-surf)'
+        default: true
+  push:
+    branches:
+      - 'ci/**'
+
+jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      app_version: ${{ steps.set-version.outputs.app_version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: set-matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BUILD_WINDOWS: ${{ inputs.build_windows }}
+          BUILD_LINUX: ${{ inputs.build_linux }}
+        run: |
+          matrix='{"include":['
+          if [[ "$EVENT_NAME" != "workflow_dispatch" || "$BUILD_WINDOWS" == "true" ]]; then
+            matrix="$matrix{\"os\":\"windows-latest\",\"build_command\":\"yarn build:desktop:win:x64\"},"
+          fi
+          if [[ "$EVENT_NAME" != "workflow_dispatch" || "$BUILD_LINUX" == "true" ]]; then
+            matrix="$matrix{\"os\":\"ubuntu-22.04\",\"build_command\":\"yarn build:desktop:lin:x64\"},"
+          fi
+          matrix="${matrix%,}]}"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+      - id: set-version
+        env:
+          INPUT_VERSION: ${{ inputs.app_version }}
+        run: |
+          version="$INPUT_VERSION"
+          if [[ -z "$version" ]]; then
+            version=$(node -p "require('./app/package.json').version")
+          fi
+          echo "app_version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.matrix != '{"include":[]}'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.13.1
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache node_modules
+        uses: actions/cache@v4
+        with:
+          path: '**/node_modules'
+          key: ${{ runner.os }}-${{ runner.arch }}-node-${{ hashFiles('**/yarn.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-node-
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            packages/backend
+            packages/backend-server
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Cache cargo-about binary
+        id: cache-cargo-about
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-about*
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-about-0.8.2
+
+      - name: Install cargo-about
+        if: steps.cache-cargo-about.outputs.cache-hit != 'true'
+        run: cargo install cargo-about --version 0.8.2
+
+      - name: Install dependencies
+        run: |
+          yarn config set network-timeout 300000
+          yarn install --frozen-lockfile --network-timeout 300000
+
+      - name: Build for ${{ matrix.os }}
+        run: ${{ matrix.build_command }}
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          M_VITE_APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          P_VITE_APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          R_VITE_APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+
+          HUSKY: 0
+          # Never look for signing certificates in the runner store. Windows signing
+          # only happens when a WIN_CSC_LINK secret is configured below.
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          NODE_OPTIONS: --max_old_space_size=8192
+
+          PRODUCT_NAME: 'Surf'
+          M_VITE_PRODUCT_NAME: 'Surf'
+          BUILD_RESOURCES_DIR: build/resources/prod
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fork-build-${{ matrix.os }}
+          if-no-files-found: error
+          path: |
+            app/dist/*.exe
+            app/dist/*.AppImage
+            app/dist/*.yml
+
+  arch-package:
+    if: github.event_name != 'workflow_dispatch' || inputs.build_arch
+    runs-on: ubuntu-22.04
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git nodejs npm yarn rust clang pkgconf python sudo
+
+      - uses: actions/checkout@v4
+
+      - name: Mark checkout safe for the build user
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build package with makepkg
+        env:
+          SURF_PKGVER: ${{ inputs.app_version }}
+        run: |
+          useradd -m builder
+          chown -R builder "$GITHUB_WORKSPACE"
+          # makepkg refuses to run as root.
+          sudo -u builder --preserve-env=SURF_PKGVER bash -c 'cd packaging/arch && makepkg --noconfirm'
+
+      - name: Upload Arch package
+        uses: actions/upload-artifact@v4
+        with:
+          name: fork-build-arch-pkg
+          if-no-files-found: error
+          path: packaging/arch/*.pkg.tar.*

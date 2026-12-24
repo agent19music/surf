@@ -1,8 +1,7 @@
 name: Release
 
 permissions:
-  id-token: write
-  contents: write
+  contents: read
 
 on:
   workflow_dispatch:
@@ -66,7 +65,7 @@ jobs:
             matrix="$matrix{\"os\":\"ubuntu-22.04\",\"architecture\":\"x64\",\"build_command\":\"yarn build:desktop:lin:x64\"},"
           fi
           matrix="${matrix%,}]}"
-          echo "matrix=$matrix" >> $GITHUB_OUTPUT
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
     needs: determine_builds
@@ -74,7 +73,7 @@ jobs:
       matrix: ${{fromJson(needs.determine_builds.outputs.matrix)}}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -82,18 +81,15 @@ jobs:
           node-version: 24.13.1
 
       - name: Set up Rust
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          override: true
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Cache node_modules
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: '**/node_modules'
-          key: ${{ runner.os }}-${{ matrix.architecture }}-node-${{ hashFiles('**/yarn.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-node-${{ hashFiles('**/yarn.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ matrix.architecture }}-node-
+            ${{ runner.os }}-${{ runner.arch }}-node-
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
@@ -101,14 +97,14 @@ jobs:
           workspaces: |
             packages/backend
             packages/backend-server
-          key: ${{ runner.os }}-${{ matrix.architecture }}-rust-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache cargo-about binary
         id: cache-cargo-about
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/cargo-about
-          key: ${{ runner.os }}-${{ matrix.architecture }}-cargo-about-0.8.2
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-about-0.8.2
 
       - name: Install cargo-about
         if: steps.cache-cargo-about.outputs.cache-hit != 'true'
@@ -119,7 +115,7 @@ jobs:
           yarn config set network-timeout 300000
           yarn install --frozen-lockfile --network-timeout 300000
 
-      - name: build for ${{ matrix.os }}-${{ matrix.architecture }}
+      - name: build for ${{ matrix.os }}-${{ runner.arch }}
         run: ${{ matrix.build_command }}
         env:
           APP_VERSION: ${{ inputs.app_version }}
@@ -128,6 +124,13 @@ jobs:
           R_VITE_APP_VERSION: ${{ inputs.app_version }}
 
           HUSKY: 0
+          # Never look for signing certificates in the runner store. Windows/macOS signing
+          # only happens when a CSC_LINK / WIN_CSC_LINK secret is configured below.
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
           NODE_OPTIONS: --max_old_space_size=8192
 
           PRODUCT_NAME: ${{ inputs.product_name }}
@@ -138,7 +141,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: build-${{ matrix.os }}-${{ matrix.architecture }}
+          name: build-${{ matrix.os }}-${{ runner.arch }}
           path: |
             app/dist/*.dmg
             app/dist/*.exe
@@ -148,13 +151,15 @@ jobs:
 
   create-release:
     needs: [build]
+    permissions:
+      contents: write
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: build/
       - name: create GitHub Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           draft: false
           prerelease: ${{ inputs.is_prerelease }}

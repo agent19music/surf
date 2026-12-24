@@ -2473,7 +2473,7 @@ dependencies = [
 [[package]]
 name = "usearch"
 version = "2.14.0"
-source = "git+https://github.com/deta/usearch?branch=main#6d4f1bf50385d6cdc4f9a5f4bbb5b2db0fee6611"
+source = "git+https://github.com/deta/usearch?rev=6d4f1bf50385d6cdc4f9a5f4bbb5b2db0fee6611#6d4f1bf50385d6cdc4f9a5f4bbb5b2db0fee6611"
 dependencies = [
  "cxx",
  "cxx-build",
