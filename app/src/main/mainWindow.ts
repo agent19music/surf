@@ -19,6 +19,8 @@ import {
 } from './utils'
 
 import { getWebRequestManager } from './webRequestManager'
+import { withChromiumClientHints } from './userAgent'
+import { shouldOpenAuthPopupWindow } from './oauthPopupPolicy'
 // import electronDragClick from 'electron-drag-click'
 import { writeFile } from 'fs/promises'
 import {
@@ -196,18 +198,28 @@ export function createWindow() {
 
   webRequestManager.addBeforeSendHeaders(webviewSession, (details, callback) => {
     const { requestHeaders, url, id } = details
-    const parsedURL = new URL(url)
-    const isTwitch = parsedURL.hostname === 'twitch.tv' || parsedURL.hostname.endsWith('.twitch.tv')
-    const isGoogleAccounts = parsedURL.hostname === 'accounts.google.com'
+    let hostname = ''
+    try {
+      hostname = new URL(url).hostname
+    } catch {
+      callback({})
+      return
+    }
+    const isTwitch = hostname === 'twitch.tv' || hostname.endsWith('.twitch.tv')
+    const isGoogleAccounts = hostname === 'accounts.google.com'
 
+    const nextHeaders = withChromiumClientHints(requestHeaders, url)
     if (!isTwitch) {
-      requestHeaders['User-Agent'] = isGoogleAccounts
+      nextHeaders['User-Agent'] = isGoogleAccounts
         ? webviewSessionUserAgentGoogle
         : webviewSessionUserAgent
     }
 
-    requestHeaderMap.set(id, url, { ...requestHeaders })
-    callback({ requestHeaders })
+    const headerStrings = Object.fromEntries(
+      Object.entries(nextHeaders).map(([k, v]) => [k, Array.isArray(v) ? v.join(' ') : v])
+    )
+    requestHeaderMap.set(id, url, headerStrings)
+    callback({ requestHeaders: nextHeaders })
   })
 
   webRequestManager.addHeadersReceived(webviewSession, (details, callback) => {
@@ -471,9 +483,7 @@ function setupMainWindowWebContentsHandlers(
     contents.setWindowOpenHandler((details: Electron.HandlerDetails) => {
       // If there is a frame name or features provided we assume the request
       // is part of a auth flow and we create a new isolated window for it
-      const shouldCreateWindow =
-        details.disposition === 'new-window' &&
-        (details.frameName !== '' || details.features !== '')
+      const shouldCreateWindow = shouldOpenAuthPopupWindow(details)
 
       if (shouldCreateWindow) {
         // IMPORTANT NOTE: DO NOT expose any sort of Node.js capabilities to the newly
@@ -527,9 +537,7 @@ function setupWebContentsViewWebContentsHandlers(contents: Electron.WebContents)
       log.log('WebContentsView Window open handler called with details:', details)
       // If there is a frame name or features provided we assume the request
       // is part of a auth flow and we create a new isolated window for it
-      const shouldCreateWindow =
-        details.disposition === 'new-window' &&
-        (details.frameName !== '' || details.features !== '')
+      const shouldCreateWindow = shouldOpenAuthPopupWindow(details)
 
       if (shouldCreateWindow) {
         // IMPORTANT NOTE: DO NOT expose any sort of Node.js capabilities to the newly
