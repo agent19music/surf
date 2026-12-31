@@ -22,6 +22,33 @@ type ContentData = {
   title: string
 }
 
+type SleepSnapshot = {
+  bounds: Electron.Rectangle
+  url: string
+  navigationHistory: Electron.NavigationEntry[]
+  navigationHistoryIndex: number
+}
+
+const DEFAULT_TAB_SLEEP_MS = 30 * 60 * 1000
+
+function resolveTabSleepTimeoutMs(): number {
+  const raw = process.env.SURF_TAB_SLEEP_MS
+  if (raw === undefined || raw.trim() === '') return DEFAULT_TAB_SLEEP_MS
+  const parsed = Number.parseInt(raw, 10)
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0
+  return parsed
+}
+
+function isInternalOrBlankUrl(url: string): boolean {
+  if (!url || url === 'about:blank') return true
+  return (
+    checkIfSurfProtocolUrl(url) ||
+    url.startsWith('surf://') ||
+    url.startsWith('surflet://') ||
+    url.startsWith('surf-internal://')
+  )
+}
+
 export class WCView {
   manager: WCViewManager
 
@@ -31,6 +58,10 @@ export class WCView {
   opts: WebContentsViewCreateOptions
   wcv: WebContentsView
   eventListeners: Array<() => void> = []
+  lastActiveAt: number = Date.now()
+  sleeping: boolean = false
+  sleepState: SleepSnapshot | null = null
+  activeDownloadCount: number = 0
 
   contentData: ContentData = {
     title: ''
@@ -113,6 +144,14 @@ export class WCView {
       'to',
       bounds
     )
+
+    if (this.sleeping && this.sleepState) {
+      this.sleepState.bounds = {
+        ...this.sleepState.bounds,
+        ...bounds
+      }
+      return
+    }
 
     const currentBounds = this.wcv.getBounds()
     const fullBounds = {
@@ -320,14 +359,22 @@ export class WCView {
   }
 
   isCurrentlyAudible() {
+    if (this.sleeping || !this.wcv || this.wcv.webContents.isDestroyed()) return false
     return this.wcv.webContents.isCurrentlyAudible()
   }
 
   send(channel: string, args: any[]) {
+    if (this.sleeping || !this.wcv || this.wcv.webContents.isDestroyed()) return
     this.wcv.webContents.send(channel, ...args)
   }
 
   getNavigationHistory() {
+    if (this.sleeping && this.sleepState) {
+      return {
+        entries: this.sleepState.navigationHistory,
+        index: this.sleepState.navigationHistoryIndex
+      }
+    }
     const entries = this.wcv.webContents.navigationHistory.getAllEntries()
     const index = this.wcv.webContents.navigationHistory.getActiveIndex()
 
@@ -335,7 +382,7 @@ export class WCView {
   }
 
   async capturePage(rect?: Electron.Rectangle, quality: 'low' | 'medium' | 'high' = 'low') {
-    if (!this.wcv || !this.wcv.webContents || this.wcv.webContents.isDestroyed()) {
+    if (this.sleeping || !this.wcv || !this.wcv.webContents || this.wcv.webContents.isDestroyed()) {
       log.warn(`[main] WebContentsView ${this.id} screenshot capture failed: no web contents`)
       return null
     }
@@ -391,8 +438,13 @@ export class WCView {
   onDestroy() {
     log.log('[main] webcontentsview-destroy: destroying view with id', this.id)
     this.eventListeners.forEach((unsub) => unsub())
-    this.wcv.webContents.removeAllListeners()
-    this.wcv.webContents.close()
+    this.eventListeners = []
+    if (!this.sleeping && this.wcv && !this.wcv.webContents.isDestroyed()) {
+      this.wcv.webContents.removeAllListeners()
+      this.wcv.webContents.close()
+    }
+    this.sleeping = false
+    this.sleepState = null
   }
 }
 
@@ -408,6 +460,9 @@ export class WCViewManager extends EventEmitterBase<WCViewManagerEvents> {
   activeOverlayViewId: string | null = null
 
   ipcEventListeners: IPCListenerUnsubscribe[] = []
+  tabSleepTimeoutMs: number = resolveTabSleepTimeoutMs()
+  sleepSweepTimer: ReturnType<typeof setInterval> | null = null
+  private downloadListenerCleanup: (() => void) | null = null
 
   constructor(window: BrowserWindow) {
     super()
@@ -438,6 +493,172 @@ export class WCViewManager extends EventEmitterBase<WCViewManagerEvents> {
     })
 
     this.attachIPCEvents()
+    this.startTabSleepMonitor()
+  }
+
+  private startTabSleepMonitor() {
+    if (this.tabSleepTimeoutMs <= 0) {
+      log.log('[main] Tab sleep disabled via SURF_TAB_SLEEP_MS=0')
+      return
+    }
+
+    const wcvSession = session.fromPartition('persist:horizon')
+    const onWillDownload = (
+      _event: Electron.Event,
+      item: Electron.DownloadItem,
+      webContents: Electron.WebContents
+    ) => {
+      const view = this.getViewByWebContentsId(webContents.id)
+      if (!view) return
+      view.activeDownloadCount += 1
+      view.lastActiveAt = Date.now()
+      item.once('done', () => {
+        view.activeDownloadCount = Math.max(0, view.activeDownloadCount - 1)
+        view.lastActiveAt = Date.now()
+      })
+    }
+    wcvSession.on('will-download', onWillDownload)
+    this.downloadListenerCleanup = () => {
+      wcvSession.removeListener('will-download', onWillDownload)
+    }
+
+    const sweepIntervalMs = Math.min(60_000, Math.max(5_000, Math.floor(this.tabSleepTimeoutMs / 4)))
+    this.sleepSweepTimer = setInterval(() => {
+      this.sweepIdleBackgroundViews()
+    }, sweepIntervalMs)
+    if (typeof this.sleepSweepTimer.unref === 'function') {
+      this.sleepSweepTimer.unref()
+    }
+  }
+
+  private canSleepView(view: WCView, now: number): boolean {
+    if (
+      view.sleeping ||
+      view.isOverlay ||
+      view.opts.permanentlyActive ||
+      view.attached ||
+      view.id === this.activeViewId ||
+      view.id === this.activeOverlayViewId
+    ) {
+      return false
+    }
+    if (now - view.lastActiveAt < this.tabSleepTimeoutMs) return false
+    if (!view.wcv || view.wcv.webContents.isDestroyed()) return false
+    if (view.activeDownloadCount > 0) return false
+    if (view.wcv.webContents.isCurrentlyAudible()) return false
+    if (view.wcv.webContents.isLoading()) return false
+    if (view.wcv.webContents.isDevToolsOpened()) return false
+    const url = view.wcv.webContents.getURL() || view.opts.url || ''
+    if (isInternalOrBlankUrl(url)) return false
+    return true
+  }
+
+  private sweepIdleBackgroundViews() {
+    if (this.tabSleepTimeoutMs <= 0) return
+    const now = Date.now()
+    for (const view of this.views.values()) {
+      if (this.canSleepView(view, now)) {
+        this.sleepView(view)
+      }
+    }
+  }
+
+  private sleepView(view: WCView) {
+    try {
+      const url = view.wcv.webContents.getURL() || view.opts.url || ''
+      const navigationHistory = view.wcv.webContents.navigationHistory.getAllEntries()
+      const navigationHistoryIndex = view.wcv.webContents.navigationHistory.getActiveIndex()
+      if (!url && navigationHistory.length === 0) return
+
+      const bounds = view.wcv.getBounds()
+      log.log('[main] Putting idle background view to sleep:', view.id, url)
+
+      view.eventListeners.forEach((unsub) => unsub())
+      view.eventListeners = []
+      if (view.attached) {
+        this.removeChildView(view)
+      }
+      view.wcv.webContents.removeAllListeners()
+      view.wcv.webContents.close()
+
+      view.sleeping = true
+      view.sleepState = {
+        bounds,
+        url,
+        navigationHistory,
+        navigationHistoryIndex
+      }
+    } catch (err) {
+      log.warn('[main] Failed to sleep view:', view.id, err)
+    }
+  }
+
+  wakeView(view: WCView) {
+    if (!view.sleeping) {
+      view.lastActiveAt = Date.now()
+      return
+    }
+
+    const snapshot = view.sleepState
+    const targetUrl = snapshot?.url || view.opts.url || ''
+    log.log('[main] Waking sleeping view:', view.id, targetUrl)
+
+    const parition = view.opts.partition || 'persist:horizon'
+    const wcvSession = session.fromPartition(parition)
+    const userConfig = getUserConfig()
+    const isDarkMode = userConfig.settings?.app_style === 'dark'
+    const backgroundColor = isDarkMode ? '#1a1a1a' : '#ffffff'
+
+    view.wcv = new WebContentsView({
+      webPreferences: {
+        session: wcvSession,
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: view.opts.sandbox ?? false,
+        webSecurity: !isDev,
+        scrollBounce: true,
+        defaultFontSize: 16,
+        spellcheck: false,
+        autoplayPolicy: 'document-user-activation-required',
+        preload: view.opts.preload || path.resolve(__dirname, '../preload/webcontents.js'),
+        additionalArguments: view.opts.additionalArguments || [],
+        transparent: view.opts.transparent,
+        webviewTag: true,
+        backgroundColor
+      }
+    })
+
+    if (snapshot?.bounds) {
+      view.wcv.setBounds(snapshot.bounds)
+    }
+
+    view.sleeping = false
+    view.sleepState = null
+    view.lastActiveAt = Date.now()
+
+    this.attachViewIPCEvents(view)
+    this.emit('create', view)
+
+    const hasHistory =
+      snapshot &&
+      snapshot.navigationHistory.length > 0 &&
+      snapshot.navigationHistoryIndex >= 0
+
+    if (hasHistory) {
+      try {
+        view.wcv.webContents.navigationHistory.restore({
+          index: snapshot.navigationHistoryIndex,
+          entries: snapshot.navigationHistory
+        })
+      } catch (err) {
+        log.warn('[main] Failed to restore navigationHistory on wake, falling back to URL:', err)
+        if (targetUrl) {
+          void view.wcv.webContents.loadURL(targetUrl)
+        }
+      }
+    } else if (targetUrl) {
+      void view.wcv.webContents.loadURL(targetUrl)
+    }
   }
 
   applyColorSchemeToView(view: WCView, colorScheme: 'light' | 'dark') {
@@ -495,7 +716,9 @@ export class WCViewManager extends EventEmitterBase<WCViewManagerEvents> {
   }
 
   getWebContentsViews() {
-    return Array.from(this.views.values()).map((v) => v.wcv)
+    return Array.from(this.views.values())
+      .filter((v) => !v.sleeping && v.wcv && !v.wcv.webContents.isDestroyed())
+      .map((v) => v.wcv)
   }
 
   async createView(opts: WebContentsViewCreateOptions) {
@@ -691,16 +914,24 @@ export class WCViewManager extends EventEmitterBase<WCViewManagerEvents> {
       return
     }
 
+    if (view.sleeping) {
+      this.wakeView(view)
+    }
+    view.lastActiveAt = Date.now()
     await view.loadURL(url)
   }
 
   addChildView(view: WCView) {
+    if (view.sleeping) return
     this.window.contentView.addChildView(view.wcv)
     view.attached = true
   }
 
   removeChildView(view: WCView) {
-    this.window.contentView.removeChildView(view.wcv)
+    if (!view.attached && view.sleeping) return
+    if (view.wcv) {
+      this.window.contentView.removeChildView(view.wcv)
+    }
     view.attached = false
   }
 
@@ -713,6 +944,11 @@ export class WCViewManager extends EventEmitterBase<WCViewManagerEvents> {
         log.warn('[main] webcontentsview-bringToFront: no view found with id', id)
         return false
       }
+
+      if (view.sleeping) {
+        this.wakeView(view)
+      }
+      view.lastActiveAt = Date.now()
 
       // Remove and re-add to bring to front
       this.removeChildView(view)
@@ -789,6 +1025,9 @@ export class WCViewManager extends EventEmitterBase<WCViewManagerEvents> {
       log.warn('[main] webcontentsview-hide: no view found with id', id)
       return
     }
+
+    view.lastActiveAt = Date.now()
+    if (view.sleeping) return
 
     try {
       this.removeChildView(view)
@@ -897,7 +1136,7 @@ export class WCViewManager extends EventEmitterBase<WCViewManagerEvents> {
 
   getViewByWebContentsId(webContentsId: number): WCView | null {
     for (const view of this.views.values()) {
-      if (view.wcv.webContents.id === webContentsId) {
+      if (!view.sleeping && view.wcv && !view.wcv.webContents.isDestroyed() && view.wcv.webContents.id === webContentsId) {
         return view
       }
     }
@@ -1190,6 +1429,19 @@ export class WCViewManager extends EventEmitterBase<WCViewManagerEvents> {
             return true
           }
 
+          const nonWakingActions = new Set<WebContentsViewActionType>([
+            WebContentsViewActionType.DESTROY,
+            WebContentsViewActionType.SET_BOUNDS,
+            WebContentsViewActionType.HIDE,
+            WebContentsViewActionType.GET_URL,
+            WebContentsViewActionType.IS_CURRENTLY_AUDIBLE,
+            WebContentsViewActionType.GET_NAVIGATION_HISTORY,
+            WebContentsViewActionType.CAPTURE_PAGE
+          ])
+          if (view.sleeping && !nonWakingActions.has(type)) {
+            this.wakeView(view)
+          }
+
           if (type === WebContentsViewActionType.ACTIVATE) {
             return this.activateView(view.id)
           } else if (type === WebContentsViewActionType.RELOAD) {
@@ -1217,6 +1469,7 @@ export class WCViewManager extends EventEmitterBase<WCViewManagerEvents> {
             view.insertText(payload.text)
             return true
           } else if (type === WebContentsViewActionType.GET_URL) {
+            if (view.sleeping) return view.sleepState?.url || view.opts.url || ''
             return view.wcv.webContents.getURL()
           } else if (type === WebContentsViewActionType.CHANGE_PERMANENTLY_ACTIVE) {
             return view.changePermanentlyActive(payload)
@@ -1259,6 +1512,7 @@ export class WCViewManager extends EventEmitterBase<WCViewManagerEvents> {
           } else if (type === WebContentsViewActionType.GET_NAVIGATION_HISTORY) {
             return view.getNavigationHistory()
           } else if (type === WebContentsViewActionType.CAPTURE_PAGE) {
+            if (view.sleeping) return null
             let hideAgain = false
             if (!view.attached) {
               this.addChildView(view)
@@ -1295,6 +1549,14 @@ export class WCViewManager extends EventEmitterBase<WCViewManagerEvents> {
   }
 
   cleanup() {
+    if (this.sleepSweepTimer !== null) {
+      clearInterval(this.sleepSweepTimer)
+      this.sleepSweepTimer = null
+    }
+    if (this.downloadListenerCleanup) {
+      this.downloadListenerCleanup()
+      this.downloadListenerCleanup = null
+    }
     this.destoryAllViews()
     this.removeIPCEvents()
   }

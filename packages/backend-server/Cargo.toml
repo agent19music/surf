@@ -9,7 +9,7 @@ cxx = "1.0.124"
 thiserror = "1.0.63"
 serde_json = "1.0.121"
 serde = "1.0.204"
-usearch = { git = "https://github.com/deta/usearch", branch = "main" }
+usearch = { git = "https://github.com/deta/usearch", rev = "6d4f1bf50385d6cdc4f9a5f4bbb5b2db0fee6611" }
 html-escape = "0.2.13"
 unicode-normalization = "0.1.23"
 unicode-segmentation = "1.11.0"

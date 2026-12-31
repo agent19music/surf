@@ -359,20 +359,64 @@ window.addEventListener('keydown', async (event: KeyboardEvent) => {
   })
 })
 
-window.addEventListener('wheel', (event: WheelEvent) => {
-  sendPageEvent(WebViewEventSendNames.Wheel, {
-    deltaX: event.deltaX,
-    deltaY: event.deltaY,
-    deltaZ: event.deltaZ,
-    deltaMode: event.deltaMode,
-    clientX: event.clientX,
-    clientY: event.clientY,
-    pageX: event.pageX,
-    pageY: event.pageY,
-    screenX: event.screenX,
-    screenY: event.screenY
-  })
-})
+function createThrottle<T extends (...args: any[]) => void>(fn: T, intervalMs: number): T {
+  let lastCall = 0
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let pendingArgs: Parameters<T> | null = null
+
+  return ((...args: Parameters<T>) => {
+    const now = performance.now()
+    const remaining = intervalMs - (now - lastCall)
+    if (remaining <= 0) {
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+      pendingArgs = null
+      lastCall = now
+      fn(...args)
+    } else {
+      pendingArgs = args
+      if (timer === null) {
+        timer = setTimeout(() => {
+          timer = null
+          lastCall = performance.now()
+          if (pendingArgs) {
+            const next = pendingArgs
+            pendingArgs = null
+            fn(...next)
+          }
+        }, remaining)
+      }
+    }
+  }) as T
+}
+
+const sendThrottledWheel = createThrottle(
+  (payload: WebViewSendEvents[WebViewEventSendNames.Wheel]) => {
+    sendPageEvent(WebViewEventSendNames.Wheel, payload)
+  },
+  16
+)
+
+window.addEventListener(
+  'wheel',
+  (event: WheelEvent) => {
+    sendThrottledWheel({
+      deltaX: event.deltaX,
+      deltaY: event.deltaY,
+      deltaZ: event.deltaZ,
+      deltaMode: event.deltaMode,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      pageX: event.pageX,
+      pageY: event.pageY,
+      screenX: event.screenX,
+      screenY: event.screenY
+    })
+  },
+  { passive: true }
+)
 
 const createDragEventCopy = (e: DragEvent) => ({
   ...e, // this exists to make TypeScript happy
@@ -418,18 +462,31 @@ const getDragMetadata = async (resourceId: string): Promise<DragMetadata | null>
   return null
 }
 
+const sendThrottledDragOver = createThrottle(
+  (payload: ReturnType<typeof createDragEventCopy>) => {
+    sendPageEvent(WebViewEventSendNames.DragOver, payload)
+  },
+  32
+)
+const sendThrottledDrag = createThrottle(
+  (payload: ReturnType<typeof createDragEventCopy>) => {
+    sendPageEvent(WebViewEventSendNames.Drag, payload)
+  },
+  32
+)
+
 window.addEventListener(
   'dragover',
   (e: DragEvent) => {
     e.preventDefault()
-    sendPageEvent(WebViewEventSendNames.DragOver, createDragEventCopy(e))
+    sendThrottledDragOver(createDragEventCopy(e))
   },
   { capture: true }
 )
 window.addEventListener(
   'drag',
   (event: DragEvent) => {
-    sendPageEvent(WebViewEventSendNames.Drag, createDragEventCopy(event))
+    sendThrottledDrag(createDragEventCopy(event))
   },
   { capture: true }
 )

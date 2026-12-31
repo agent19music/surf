@@ -1,0 +1,50 @@
+# Deta Surf for Arch Linux (and Arch-based distros such as Omarchy), built from this
+# checkout. Adapted from the nitorel-surf PKGBUILD.
+#
+#   cd packaging/arch && makepkg -si
+#
+# pkgver is read from app/package.json unless overridden:
+#   SURF_PKGVER=1.4.7 makepkg -si
+pkgname=deta-surf
+pkgver="${SURF_PKGVER:-$(sed -n 's/^  "version": "\([^"]*\)".*/\1/p' "$(dirname "${BASH_SOURCE[0]}")/../../app/package.json" | head -n1)}"
+pkgver="${pkgver//-/_}"
+pkgrel=1
+pkgdesc='Surf: a personal knowledge browser for files, notes and the web (Deta Surf, personal build)'
+arch=('x86_64')
+url='https://github.com/agent19music/surf'
+license=('Apache-2.0')
+depends=('gtk3' 'nss' 'alsa-lib' 'libsecret' 'libnotify' 'openssl' 'xdg-utils' 'mesa')
+# Node >= 22.18, yarn and cargo are checked in build(): they may come from mise, nvm or rustup.
+makedepends=('git' 'clang' 'pkgconf')
+# makepkg's default CFLAGS/LDFLAGS and LTO break the C++ (usearch, cxx) and onnxruntime
+# parts of the Rust backend.
+options=('!strip' '!debug' '!lto' '!buildflags')
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/../.."
+  local tool
+  for tool in node yarn cargo; do
+    command -v "$tool" >/dev/null || { echo "$tool is required to build $pkgname" >&2; return 1; }
+  done
+  # Never package an earlier build.
+  rm -rf app/dist/linux-unpacked
+  yarn install --frozen-lockfile
+  TURBO_TELEMETRY_DISABLED=1 HUSKY=0 APP_VERSION="$pkgver" yarn build
+  (cd app && APP_VERSION="$pkgver" LINUX_TARGETS=dir npx electron-builder --linux dir --x64 \
+    --config build/electron-builder-config.js --publish never)
+  # electron-builder names the Linux binary after the package name ("desktop").
+  [[ -x app/dist/linux-unpacked/desktop ]]
+}
+
+package() {
+  cd "$startdir/../.."
+  install -d "$pkgdir/opt/$pkgname"
+  cp -a app/dist/linux-unpacked/. "$pkgdir/opt/$pkgname/"
+  install -Dm755 "$startdir/deta-surf" "$pkgdir/usr/bin/deta-surf"
+  install -Dm644 "$startdir/deta-surf.desktop" "$pkgdir/usr/share/applications/deta-surf.desktop"
+  install -Dm644 app/build/resources/prod/icon.png \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/deta-surf.png"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

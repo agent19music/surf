@@ -25,9 +25,9 @@ lazy_static = "1.4.0"
 text-splitter = { version = "0.6.3" }
 url = "2.5.0"
 regex = "1.10.3"
-quick-xml = { version = "0.31", features = ["serde"] }
+quick-xml = { version = "0.41", features = ["serde"] }
 crossbeam-channel = "0.5.15"
-lopdf = "0.32.0"
+lopdf = "0.42"
 reqwest = { version = "0.11.25", features = ["json", "stream", "blocking"] }
 futures = "0.3.30"
 anyhow = "1.0.86"

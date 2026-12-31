@@ -52,12 +52,28 @@
   },
   "resolutions": {
     "cookie": "^0.7.0",
-    "brace-expansion": "^2.0.2",
+    "**/app-builder-lib/minimatch/brace-expansion": "^5.0.12",
+    "**/@electron/asar/minimatch/brace-expansion": "^1.1.21",
+    "**/@eslint/eslintrc/minimatch/brace-expansion": "^1.1.21",
+    "**/@humanwhocodes/config-array/minimatch/brace-expansion": "^1.1.21",
+    "**/dir-compare/minimatch/brace-expansion": "^1.1.21",
+    "**/eslint-plugin-import/minimatch/brace-expansion": "^1.1.21",
+    "**/eslint-plugin-jsx-a11y/minimatch/brace-expansion": "^1.1.21",
+    "**/eslint-plugin-react/minimatch/brace-expansion": "^1.1.21",
+    "**/eslint/minimatch/brace-expansion": "^1.1.21",
+    "**/jake/minimatch/brace-expansion": "^1.1.21",
+    "**/@electron/asar/glob/minimatch/brace-expansion": "^1.1.21",
+    "**/rimraf/glob/minimatch/brace-expansion": "^1.1.21",
+    "brace-expansion": "^2.1.7",
     "tmp": "^0.2.4",
     "devalue": "^5.4.1",
     "expr-eval-fork": "^3.0.0",
     "gray-matter/js-yaml": "3.14.2",
     "front-matter/js-yaml": "3.14.2",
-    "electron-builder/**/js-yaml": "4.1.1"
+    "electron-builder/**/js-yaml": "4.1.1",
+    "prosemirror-view": "^1.45.0",
+    "markdown-it": "^14.3.3",
+    "lodash": "^4.18.1",
+    "dompurify": "^3.5.2"
   }
 }
