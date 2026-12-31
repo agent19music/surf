@@ -160,7 +160,7 @@ jobs:
     steps:
       - name: Install Arch build dependencies
         run: |
-          pacman -Syu --noconfirm --needed git nodejs npm yarn rust clang pkgconf python sudo
+          pacman -Syu --noconfirm --needed git nodejs npm yarn rust clang pkgconf python sudo gtk3 nss alsa-lib libsecret libnotify openssl xdg-utils mesa
 
       - uses: actions/checkout@v4
 
